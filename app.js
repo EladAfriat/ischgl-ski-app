@@ -65,16 +65,77 @@ async function fetchLiveWeather() {
 
 // Baseline Day 1 Itinerary Generator
 function getDay1Baseline() {
-    return [
-        { id: 101, time: "09:00", title: "Fimbabahn A3", type: "lift", anchorRef: "node_ischgl", createdBy: "אלעד", createdAt: Date.now() },
-        { id: 102, time: "09:30", title: "מסלול 6", type: "blue", anchorRef: "node_idalp", createdBy: "אלעד", createdAt: Date.now() },
-        { id: 103, time: "10:30", title: "מסלול 23", type: "blue", anchorRef: "node_hollboden", createdBy: "אלעד", createdAt: Date.now() },
-        { id: 104, time: "11:30", title: "Höllkarbahn C2", type: "lift", anchorRef: "node_hollboden", createdBy: "אלעד", createdAt: Date.now() },
-        { id: 108, time: "13:00", title: "Höllbodenbahn C1", type: "lift", anchorRef: "node_idalp", createdBy: "אלעד", createdAt: Date.now() },
-        { id: 109, time: "13:30", title: "Flimjochbahn B2", type: "lift", anchorRef: "node_viderjoch", createdBy: "אלעד", createdAt: Date.now() },
-        { id: 110, time: "14:30", title: "מסעדת Idalp", type: "break", anchorRef: "node_idalp", createdBy: "אלעד", createdAt: Date.now() },
-        { id: 112, time: "15:30", title: "מסלול 1 למטה", type: "red", anchorRef: "node_ischgl", createdBy: "אלעד", createdAt: Date.now() }
+    const { itemMap } = normalizeTopologyGraph(topologyData);
+    if (itemMap.size === 0) return [];
+
+    const day1Sequence = [
+        "lift_A3",
+        "lift_B8",
+        "piste_6",
+        "piste_2",
+        "lift_C2",
+        "piste_23",
+        "lift_C1",
+        "lift_B2",
+        "piste_11",
+        "lift_B1",
+        "piste_8",
+        { type: "break", duration: 45 },
+        "lift_B3",
+        "piste_63",
+        "lift_N1",
+        "piste_10",
+        "piste_1"
     ];
+
+    let currentNodeId = "node_ischgl";
+    let currentMinutes = parseTimeToMinutes("09:00");
+    const steps = [];
+    const now = Date.now();
+
+    day1Sequence.forEach((entry, idx) => {
+        if (typeof entry === "object" && entry.type === "break") {
+            const hub = itemMap.get(currentNodeId);
+            const hubName = hub ? hub.name : currentNodeId;
+            steps.push({
+                id: 101 + idx,
+                time: formatMinutesToTime(currentMinutes),
+                title: `הפסקת צהריים - ${hubName}`,
+                type: "break",
+                desc: `עצירה למנוחה ואוכל באזור ${hubName} (${entry.duration} דק')`,
+                startRef: currentNodeId,
+                anchorRef: currentNodeId,
+                createdBy: "אלעד",
+                createdAt: now
+            });
+            currentMinutes += entry.duration;
+            return;
+        }
+
+        const edge = itemMap.get(entry);
+        if (!edge) return;
+
+        const targetNodeId = edge.leadsTo.find(id => itemMap.has(id) && itemMap.get(id).category === "node") || currentNodeId;
+        const { duration, waitNote } = calculateRealisticDuration(edge, currentMinutes);
+        const distanceStr = edge.lengthMeters ? `אורך: ${edge.lengthMeters.toLocaleString()} מ' | ` : "";
+
+        steps.push({
+            id: 101 + idx,
+            time: formatMinutesToTime(currentMinutes),
+            title: edge.officialTitle,
+            type: ["lift", "blue", "red", "black"].includes(edge.category) ? edge.category : "red",
+            desc: `${distanceStr}זמן כולל: ${duration} דק'${waitNote}`,
+            startRef: currentNodeId,
+            anchorRef: targetNodeId,
+            createdBy: "אלעד",
+            createdAt: now
+        });
+
+        currentNodeId = targetNodeId;
+        currentMinutes += duration;
+    });
+
+    return steps;
 }
 
 async function loadTopology() {
@@ -489,13 +550,49 @@ function isValleyDescent(edge) {
         edge.leadsTo.includes('node_samnaun');
 }
 
-function isModerateSlope(edge, itemMap) {
-    if (edge.isSkiRoute) return false;
-    const leadsToBlack = edge.leadsTo.some(targetId => {
+function isSlopeAllowed(edge, activeTypes, avoidSteep, itemMap, allowValley = false) {
+    if (!edge || edge.category === 'lift' || edge.category === 'node') return false;
+    if (!allowValley && isValleyDescent(edge)) return false;
+
+    const blackAllowed = activeTypes.includes('black');
+
+    // Hard block on black slopes unless explicitly requested
+    if (edge.category === 'black' && !blackAllowed) return false;
+
+    // Hard block on off-piste Ski Routes unless black slopes are allowed and steep runs are not avoided
+    if (edge.isSkiRoute && (!blackAllowed || avoidSteep)) return false;
+
+    // Must match the active difficulty colors for the current time window
+    if (!activeTypes.includes(edge.category)) return false;
+
+    // If avoiding steep runs, block slopes that force a transition into a black slope or ski route
+    if (avoidSteep) {
+        const forcesDifficultNext = edge.leadsTo.some(targetId => {
+            const target = itemMap.get(targetId);
+            return target && (target.category === 'black' || target.isSkiRoute);
+        });
+        if (forcesDifficultNext) return false;
+    }
+
+    return true;
+}
+
+function liftHasSafeExit(liftEdge, itemMap, activeTypes, avoidSteep) {
+    for (const targetId of liftEdge.leadsTo) {
         const target = itemMap.get(targetId);
-        return target && target.category === 'black';
-    });
-    return !leadsToBlack;
+        if (!target) continue;
+
+        const outgoing = target.category === 'node'
+            ? target.leadsTo.map(id => itemMap.get(id)).filter(Boolean)
+            : [target];
+
+        const canExitSafely = outgoing.some(edge =>
+            (edge.category === 'lift' && edge.liftCategory !== 'carpet') ||
+            isSlopeAllowed(edge, activeTypes, avoidSteep, itemMap, false)
+        );
+        if (canExitSafely) return true;
+    }
+    return false;
 }
 
 function liftLeadsToUnvisitedSlope(liftEdge, itemMap, activeTypes, avoidSteep, usedEdgesToday) {
@@ -508,9 +605,7 @@ function liftLeadsToUnvisitedSlope(liftEdge, itemMap, activeTypes, avoidSteep, u
             : [target];
 
         const hasFreshSlope = nextSlopes.some(s =>
-            activeTypes.includes(s.category) &&
-            !isValleyDescent(s) &&
-            (!avoidSteep || isModerateSlope(s, itemMap)) &&
+            isSlopeAllowed(s, activeTypes, avoidSteep, itemMap, false) &&
             !usedEdgesToday.has(s.id)
         );
         if (hasFreshSlope) return true;
@@ -527,59 +622,70 @@ function findParentNodeOfEdge(edgeId, itemMap) {
     return null;
 }
 
-function findNextEdgeTowardsWaypoint(startNodeId, targetNodeId, itemMap, preferredTypes, currentMinutes) {
+function findNextEdgeTowardsWaypoint(startNodeId, targetNodeId, itemMap, preferredTypes, currentMinutes, avoidSteep = false) {
     if (!targetNodeId || startNodeId === targetNodeId || !itemMap.has(targetNodeId)) {
         return null;
     }
 
     const liftsClosed = currentMinutes >= 16 * 60;
-    const queue = [{ nodeId: startNodeId, firstEdgeId: null }];
-    const visitedNodes = new Set([startNodeId]);
+    const blackAllowed = preferredTypes.includes('black');
 
-    while (queue.length > 0) {
-        const { nodeId, firstEdgeId } = queue.shift();
-        if (nodeId === targetNodeId) {
-            return firstEdgeId ? itemMap.get(firstEdgeId) : null;
-        }
+    const runBfs = (strictColors) => {
+        const queue = [{ nodeId: startNodeId, firstEdgeId: null }];
+        const visitedNodes = new Set([startNodeId]);
 
-        const node = itemMap.get(nodeId);
-        if (!node) continue;
-
-        const sortedEdges = [...node.leadsTo].sort((aId, bId) => {
-            const edgeA = itemMap.get(aId);
-            const edgeB = itemMap.get(bId);
-            const scoreA = edgeA && (preferredTypes.includes(edgeA.category) || edgeA.category === 'lift') ? 0 : 1;
-            const scoreB = edgeB && (preferredTypes.includes(edgeB.category) || edgeB.category === 'lift') ? 0 : 1;
-            return scoreA - scoreB;
-        });
-
-        for (const edgeId of sortedEdges) {
-            const edge = itemMap.get(edgeId);
-            if (!edge || edge.liftCategory === 'carpet') continue;
-            if (liftsClosed && edge.category === 'lift') continue;
-
-            if (isValleyDescent(edge) && !edge.leadsTo.includes(targetNodeId)) {
-                continue;
+        while (queue.length > 0) {
+            const { nodeId, firstEdgeId } = queue.shift();
+            if (nodeId === targetNodeId) {
+                return firstEdgeId ? itemMap.get(firstEdgeId) : null;
             }
 
-            if (edge.category === 'node') {
-                if (!visitedNodes.has(edge.id)) {
-                    visitedNodes.add(edge.id);
-                    queue.push({ nodeId: edge.id, firstEdgeId: firstEdgeId || edge.id });
+            const node = itemMap.get(nodeId);
+            if (!node) continue;
+
+            const sortedEdges = [...node.leadsTo].sort((aId, bId) => {
+                const edgeA = itemMap.get(aId);
+                const edgeB = itemMap.get(bId);
+                const scoreA = edgeA && (preferredTypes.includes(edgeA.category) || edgeA.category === 'lift') ? 0 : 1;
+                const scoreB = edgeB && (preferredTypes.includes(edgeB.category) || edgeB.category === 'lift') ? 0 : 1;
+                return scoreA - scoreB;
+            });
+
+            for (const edgeId of sortedEdges) {
+                const edge = itemMap.get(edgeId);
+                if (!edge || edge.liftCategory === 'carpet') continue;
+                if (liftsClosed && edge.category === 'lift') continue;
+
+                // Never route through a black slope unless black was explicitly requested
+                if (edge.category === 'black' && !blackAllowed) continue;
+                if (edge.isSkiRoute && (!blackAllowed || avoidSteep)) continue;
+
+                if (edge.category !== 'lift' && edge.category !== 'node') {
+                    if (strictColors && !preferredTypes.includes(edge.category)) continue;
+                    if (isValleyDescent(edge) && !edge.leadsTo.includes(targetNodeId)) continue;
                 }
-                continue;
-            }
 
-            for (const nextNodeId of edge.leadsTo) {
-                if (!visitedNodes.has(nextNodeId)) {
-                    visitedNodes.add(nextNodeId);
-                    queue.push({ nodeId: nextNodeId, firstEdgeId: firstEdgeId || edge.id });
+                if (edge.category === 'node') {
+                    if (!visitedNodes.has(edge.id)) {
+                        visitedNodes.add(edge.id);
+                        queue.push({ nodeId: edge.id, firstEdgeId: firstEdgeId || edge.id });
+                    }
+                    continue;
+                }
+
+                for (const nextNodeId of edge.leadsTo) {
+                    if (!visitedNodes.has(nextNodeId)) {
+                        visitedNodes.add(nextNodeId);
+                        queue.push({ nodeId: nextNodeId, firstEdgeId: firstEdgeId || edge.id });
+                    }
                 }
             }
         }
-    }
+        return null;
+    };
 
-    return null;
+    // Pass 1: strictly use only requested colors; Pass 2: allow blue/red connector slopes if needed, still blocking black
+    return runBfs(true) || runBfs(false);
 }
 
 function buildLocalItinerary(intent, rawTopology) {
@@ -597,8 +703,8 @@ function buildLocalItinerary(intent, rawTopology) {
     const preFinalNodeId = findParentNodeOfEdge(finalEdgeId, itemMap) || "node_idalp";
 
     let currentMinutes = parseTimeToMinutes(intent.startTime || "09:00");
-    const liftClosingMinutes = 16 * 60; // Official Ischgl last lift ascent: 16:00
-    const pisteClosingMinutes = 16 * 60 + 30; // Official valley run closure: 16:30
+    const liftClosingMinutes = 16 * 60;
+    const pisteClosingMinutes = 16 * 60 + 30;
 
     const morningTypes = Array.isArray(intent.morningTypes) && intent.morningTypes.length > 0
         ? intent.morningTypes
@@ -620,7 +726,6 @@ function buildLocalItinerary(intent, rawTopology) {
     const usedEdgesToday = new Set();
     const edgeUsageCount = new Map();
 
-    // Clock-driven loop: runs until lift closing (16:00) + final valley descent (up to 16:30)
     while (currentMinutes < pisteClosingMinutes) {
         const activeTypes = (!lunchTaken && currentMinutes < lunchTargetMinutes)
             ? morningTypes
@@ -640,7 +745,6 @@ function buildLocalItinerary(intent, rawTopology) {
                 break;
             }
 
-            // Trigger lunch break around lunchTargetMinutes at a mountain hub
             if (!lunchTaken && currentMinutes >= lunchTargetMinutes - 10 && currentNode.id !== 'node_ischgl') {
                 const breakDuration = 45;
                 itinerary.push({
@@ -656,7 +760,6 @@ function buildLocalItinerary(intent, rawTopology) {
                 continue;
             }
 
-            // Trigger return-to-village routing ~35 mins before 16:00 lift closure (earlier if in Samnaun)
             const isSwissSide = ['node_samnaun', 'node_alp_trida', 'node_alp_bella', 'node_alptrider_sattel', 'node_salaas', 'node_muller', 'node_visnitzkopf'].includes(currentNodeId);
             const returnTriggerMinutes = isSwissSide ? (14 * 60 + 50) : (liftClosingMinutes - 35);
 
@@ -666,7 +769,6 @@ function buildLocalItinerary(intent, rawTopology) {
                 waypointsQueue.push(preFinalNodeId);
             }
 
-            // Execute final valley run (e.g., piste_1) once at preFinalNodeId (node_idalp)
             if (returningToBase && currentNodeId === preFinalNodeId && itemMap.has(finalEdgeId)) {
                 selectedEdge = itemMap.get(finalEdgeId);
             }
@@ -676,11 +778,10 @@ function buildLocalItinerary(intent, rawTopology) {
             }
 
             if (!selectedEdge && waypointsQueue.length > 0) {
-                selectedEdge = findNextEdgeTowardsWaypoint(currentNodeId, waypointsQueue[0], itemMap, activeTypes, currentMinutes);
+                selectedEdge = findNextEdgeTowardsWaypoint(currentNodeId, waypointsQueue[0], itemMap, activeTypes, currentMinutes, avoidSteep);
             }
 
             if (!selectedEdge) {
-                // After 16:00, lifts are closed — only allow valley runs down to Ischgl
                 if (currentMinutes >= liftClosingMinutes) {
                     if (itemMap.has(finalEdgeId) && currentNode.leadsTo.includes(finalEdgeId)) {
                         selectedEdge = itemMap.get(finalEdgeId);
@@ -694,11 +795,10 @@ function buildLocalItinerary(intent, rawTopology) {
 
                     if (outgoingItems.length === 0) break;
 
-                    // 1. Pick an UNVISITED matching slope if available at this hub
+                    // 1. Pick an unvisited slope strictly matching allowed difficulty rules
                     let unusedSlopes = outgoingItems.filter(edge =>
-                        activeTypes.includes(edge.category) &&
                         !usedEdgesToday.has(edge.id) &&
-                        (!avoidSteep || isModerateSlope(edge, itemMap))
+                        isSlopeAllowed(edge, activeTypes, avoidSteep, itemMap, false)
                     );
 
                     if (unusedSlopes.length > 0) {
@@ -708,8 +808,12 @@ function buildLocalItinerary(intent, rawTopology) {
                         }
                         selectedEdge = unusedSlopes[Math.floor(Math.random() * unusedSlopes.length)];
                     } else {
-                        // 2. Otherwise take a lift to explore another peak/sector with unvisited slopes
-                        let lifts = outgoingItems.filter(edge => edge.category === 'lift' || edge.category === 'node');
+                        // 2. Take a lift that guarantees a safe exit (never traps you on a black-only summit)
+                        let lifts = outgoingItems.filter(edge =>
+                            edge.category === 'node' ||
+                            (edge.category === 'lift' && liftHasSafeExit(edge, itemMap, activeTypes, avoidSteep))
+                        );
+
                         const unusedLifts = lifts.filter(l => !usedEdgesToday.has(l.id));
                         if (unusedLifts.length > 0) lifts = unusedLifts;
 
@@ -721,11 +825,18 @@ function buildLocalItinerary(intent, rawTopology) {
                         if (lifts.length > 0) {
                             selectedEdge = lifts[Math.floor(Math.random() * lifts.length)];
                         } else {
-                            // 3. Fallback: pick the least-repeated edge from this hub
-                            const sortedByUsage = [...outgoingItems].sort((a, b) =>
+                            // 3. Fallback: pick least-repeated safe slope (never black unless requested)
+                            const safeFallbackEdges = outgoingItems.filter(edge =>
+                                edge.category === 'lift' ||
+                                edge.category === 'node' ||
+                                isSlopeAllowed(edge, activeTypes, avoidSteep, itemMap, false)
+                            );
+                            if (safeFallbackEdges.length === 0) break;
+
+                            safeFallbackEdges.sort((a, b) =>
                                 (edgeUsageCount.get(a.id) || 0) - (edgeUsageCount.get(b.id) || 0)
                             );
-                            selectedEdge = sortedByUsage[0];
+                            selectedEdge = safeFallbackEdges[0];
                         }
                     }
                 }
@@ -739,7 +850,15 @@ function buildLocalItinerary(intent, rawTopology) {
             continue;
         }
 
-        const validTargets = selectedEdge.leadsTo.filter(id => itemMap.has(id));
+        // Filter next targets so chained slope segments never force a black slope or premature valley run
+        const validTargets = selectedEdge.leadsTo.filter(id => {
+            const target = itemMap.get(id);
+            if (!target) return false;
+            if (target.category === 'node') return true;
+            if (returningToBase && target.id === finalEdgeId) return true;
+            return isSlopeAllowed(target, activeTypes, avoidSteep, itemMap, returningToBase);
+        });
+
         const nextTargetId = validTargets.length > 0
             ? validTargets[Math.floor(Math.random() * validTargets.length)]
             : currentNodeId;
@@ -776,34 +895,6 @@ function buildLocalItinerary(intent, rawTopology) {
     }
 
     return itinerary;
-}
-
-async function fetchWithRetry(url, options, maxRetries = 2, timeoutMs = 15000) {
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-        try {
-            const response = await fetch(url, { ...options, signal: controller.signal });
-            clearTimeout(timer);
-
-            if ([429, 500, 502, 503, 504].includes(response.status) && attempt < maxRetries) {
-                const delayMs = attempt * 1500;
-                console.warn(`Proxy returned ${response.status}. Retrying (${attempt + 1}/${maxRetries})...`);
-                await new Promise(resolve => setTimeout(resolve, delayMs));
-                continue;
-            }
-
-            return response;
-        } catch (err) {
-            clearTimeout(timer);
-            if (attempt < maxRetries) {
-                await new Promise(resolve => setTimeout(resolve, attempt * 1500));
-                continue;
-            }
-            throw err;
-        }
-    }
 }
 
 function fallbackLocalIntentParser(promptText, itemMap) {
